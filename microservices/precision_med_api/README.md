@@ -279,12 +279,12 @@ results/release12/
 
 **_variant_report.csv** - Per-sample clinician-facing carrier report:
 - One row per carrier per variant, covering every requested data type (NBA, EXOMES, WGS by default; IMPUTED when requested)
-- Columns: study, GP2ID, Ancestry, Gene, Variant_ID, Variant_Name, AA_change, rsID, NBA_probe_name, Zygosity, MOI, Data_type, Pathogenicity, Pathogenicity_source, Variant_interpretation, potential_biallelic, validated_by_wgs, wgs_carrier_concordance, comment
-- `comment`: confidence classification per row, derived from `Data_type`, `validated_by_wgs` and `wgs_carrier_concordance`. Note `wgs_carrier_concordance` is computed from the samples in *that run*, so on a cohort subset it is not a GP2-wide rate.
+- Columns: study, GP2ID, Ancestry, Gene, Variant_ID, Variant_Name, AA_change, rsID, NBA_probe_name, Zygosity, MOI, Data_type, Pathogenicity, Pathogenicity_source, Variant_interpretation, potential_biallelic, validated_by_ces_or_wgs, wgs_carrier_concordance, comment
+- `comment`: confidence classification per row, derived from `Data_type`, `validated_by_ces_or_wgs` and `wgs_carrier_concordance`. Note `wgs_carrier_concordance` is computed from the samples in *that run*, so on a cohort subset it is not a GP2-wide rate.
 - `--cnv-path DIR` folds exonic CNV calls (PRKN deletions/duplications, SNCA multiplications) into this report as extra rows with `Variant_ID=NA`. Non-exonic calls are excluded. A heterozygous PRKN CNV counts toward compound heterozygosity alongside PRKN SNVs.
-- `Data_type` lists every source that called the carrier, in precedence order `NBA, EXOMES, IMPUTED, WGS` (e.g. `EXOMES, WGS`); the first entry is the row's primary source
-- `validated_by_wgs`: True if the variant is also called by WGS for the same sample
-- `wgs_carrier_concordance`: per-variant confirmation rate for the row's primary source against WGS
+- `Data_type` lists every source that called the carrier, in precedence order `NBA, CES, IMPUTED, WGS` (e.g. `CES, WGS`); the first entry is the row's primary source. Clinical exomes are reported as `CES`; the internal data type and the `--data-types EXOMES` flag keep the name `EXOMES`
+- `validated_by_ces_or_wgs`: True if the NBA call is confirmed by CES or WGS for the same sample; False if that sample has CES or WGS data but neither calls it; blank when only one data type is available (CES-only, WGS-only and CNV rows are blank)
+- `wgs_carrier_concordance`: per-variant NBA-vs-WGS confirmation rate; blank for variants called only by CES or WGS, or where no WGS data was available
 - `potential_biallelic`: True if sample is hom, or has ≥2 het variants, in an AR gene. Blank for purely dominant/risk MOI (AD, XLD, risk), where biallelic status does not apply
 - Only best-performing NBA probe included per variant
 - See [OUTPUT_DICTIONARY.md](OUTPUT_DICTIONARY.md) for full column semantics (via probe selection)

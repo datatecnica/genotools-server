@@ -421,7 +421,7 @@ class TestGenerateVariantReport:
         by_id = report.set_index('GP2ID')['Data_type'].to_dict()
         assert by_id['MOCK_EUR_P001'] == 'NBA'
         assert by_id['MOCK_EUR_P002'] == 'WGS'
-        assert by_id['MOCK_EUR_P003'] == 'EXOMES'
+        assert by_id['MOCK_EUR_P003'] == 'CES'   # clinical exomes report as CES
         assert by_id['MOCK_EUR_P004'] == 'IMPUTED'
 
     def test_columns_match_nba_wgs_format(self, report_gen, tmp_path):
@@ -432,7 +432,7 @@ class TestGenerateVariantReport:
             'study', 'GP2ID', 'Ancestry', 'Gene', 'Variant_ID', 'Variant_Name', 'AA_change',
             'rsID', 'NBA_probe_name', 'Zygosity', 'MOI', 'Data_type', 'Pathogenicity',
             'Pathogenicity_source', 'Variant_interpretation',
-            'potential_biallelic', 'validated_by_wgs', 'wgs_carrier_concordance', 'comment',
+            'potential_biallelic', 'validated_by_ces_or_wgs', 'wgs_carrier_concordance', 'comment',
         ]
 
     def test_data_type_lists_all_sources_in_preference_order(self, report_gen, tmp_path):
@@ -447,13 +447,15 @@ class TestGenerateVariantReport:
 
         # One deduplicated row, NBA is primary so its probe name is retained
         assert len(report) == 1
-        assert report['Data_type'].iloc[0] == 'NBA, EXOMES, IMPUTED, WGS'
+        assert report['Data_type'].iloc[0] == 'NBA, CES, IMPUTED, WGS'
         assert report['NBA_probe_name'].iloc[0] == '1:100000:A:C'
 
-    def test_exomes_carrier_validated_by_wgs(self, report_gen, tmp_path):
-        confirmed = 'MOCK_EUR_P001'   # EXOMES + WGS carrier
-        refuted   = 'MOCK_EUR_P002'   # EXOMES carrier, in WGS cohort but not called
-        no_wgs    = 'MOCK_EUR_P003'   # EXOMES carrier, absent from WGS entirely
+    def test_ces_only_rows_are_not_validation_candidates(self, report_gen, tmp_path):
+        """Only NBA calls are judged: a CES row has nothing to validate, so the
+        flag stays blank whatever WGS says."""
+        confirmed = 'MOCK_EUR_P001'   # CES + WGS carrier
+        refuted   = 'MOCK_EUR_P002'   # CES carrier, in WGS cohort but not called
+        no_wgs    = 'MOCK_EUR_P003'   # CES carrier, absent from WGS entirely
         files = {
             'EXOMES': _write_type_parquet(
                 tmp_path, 'EXOMES', {confirmed: 1.0, refuted: 1.0, no_wgs: 1.0}),
@@ -462,9 +464,27 @@ class TestGenerateVariantReport:
         }
         report = self._read(report_gen, files, tmp_path).set_index('GP2ID')
 
-        assert report.loc[confirmed, 'validated_by_wgs'] == True
-        assert report.loc[refuted, 'validated_by_wgs'] == False
-        assert pd.isna(report.loc[no_wgs, 'validated_by_wgs'])
+        assert report.loc[confirmed, 'Data_type'] == 'CES, WGS'
+        assert report['validated_by_ces_or_wgs'].isna().all()
+
+    def test_nba_validated_by_ces_or_wgs(self, report_gen, tmp_path):
+        by_wgs  = 'MOCK_EUR_P001'   # NBA + WGS
+        by_ces  = 'MOCK_EUR_P002'   # NBA + CES, no WGS call
+        neither = 'MOCK_EUR_P003'   # NBA only, but has WGS data
+        alone   = 'MOCK_EUR_P004'   # NBA only, no WGS or CES data at all
+        files = {
+            'NBA': _write_type_parquet(
+                tmp_path, 'NBA', {by_wgs: 1.0, by_ces: 1.0, neither: 1.0, alone: 1.0}),
+            'EXOMES': _write_type_parquet(tmp_path, 'EXOMES', {by_ces: 1.0}),
+            'WGS': _write_type_parquet(
+                tmp_path, 'WGS', {by_wgs: 1.0}, non_carriers=[neither]),
+        }
+        report = self._read(report_gen, files, tmp_path).set_index('GP2ID')
+
+        assert report.loc[by_wgs,  'validated_by_ces_or_wgs'] == True
+        assert report.loc[by_ces,  'validated_by_ces_or_wgs'] == True
+        assert report.loc[neither, 'validated_by_ces_or_wgs'] == False
+        assert pd.isna(report.loc[alone, 'validated_by_ces_or_wgs'])
 
     def test_concordance_is_per_source(self, report_gen, tmp_path):
         # NBA: 1 of 2 carriers confirmed → 0.5. IMPUTED: 1 of 1 → 1.0.
@@ -690,7 +710,7 @@ class TestCnvIntegration:
         # A CNV has no probe and cannot be WGS-validated
         assert row.rsID == ''
         assert row.NBA_probe_name == ''
-        assert row.validated_by_wgs == ''
+        assert row.validated_by_ces_or_wgs == ''
         assert row.wgs_carrier_concordance == ''
         assert row.study == 'MOCK'
 
@@ -724,10 +744,10 @@ class TestVariantComments:
     """The `comment` column: confidence classification for NBA/WGS rows."""
 
     def _rows(self, specs):
-        """specs: list of (Data_type, validated_by_wgs, concordance)."""
+        """specs: list of (Data_type, validated_by_ces_or_wgs, concordance)."""
         return pd.DataFrame({
             'Data_type': [a for a, _, _ in specs],
-            'validated_by_wgs': [b for _, b, _ in specs],
+            'validated_by_ces_or_wgs': [b for _, b, _ in specs],
             'wgs_carrier_concordance': [c for _, _, c in specs],
             'Variant_Name': [f'v{i}' for i in range(len(specs))],
         })
@@ -777,9 +797,77 @@ class TestVariantComments:
             VARIANT_COMMENTS['nba_high'], VARIANT_COMMENTS['nba_very_low'],
         ]
 
-    def test_exomes_and_imputed_only_left_blank(self):
-        df = self._rows([('EXOMES', None, None), ('IMPUTED', None, None)])
+    def test_imputed_only_left_blank(self):
+        df = self._rows([('IMPUTED', None, None)])
         assert assign_variant_comment(df).isna().all()
+
+    def test_ces_codes(self):
+        df = self._rows([
+            ('CES', None, None),            # CES only
+            ('NBA, CES', None, 0.10),       # NBA + CES, no WGS: CES validates
+            ('EXOMES', None, None),         # internal name accepted too
+            ('NBA, EXOMES', None, None),
+        ])
+        assert assign_variant_comment(df).tolist() == [
+            VARIANT_COMMENTS['ces_only'],
+            VARIANT_COMMENTS['nba_ces_valid'],
+            VARIANT_COMMENTS['ces_only'],
+            VARIANT_COMMENTS['nba_ces_valid'],
+        ]
+
+    def test_wgs_outranks_ces(self):
+        """CES+WGS and all three modalities keep the WGS verdict."""
+        df = self._rows([
+            ('CES, WGS', None, None),        # no NBA call -> WGS only
+            ('NBA, CES, WGS', True, 0.9),    # all three -> WGS-validated
+        ])
+        assert assign_variant_comment(df).tolist() == [
+            VARIANT_COMMENTS['wgs_only'],
+            VARIANT_COMMENTS['nba_wgs_valid'],
+        ]
+
+    def test_ces_comments_end_to_end(self, report_gen, tmp_path):
+        """The CES texts reach the saved CSV, and WGS still wins on a 3-way row."""
+        ces_only = 'MOCK_EUR_P001'
+        nba_ces  = 'MOCK_EUR_P002'
+        all_three = 'MOCK_EUR_P003'
+        files = {
+            'NBA': _write_type_parquet(
+                tmp_path, 'NBA', {nba_ces: 1.0, all_three: 1.0}),
+            'EXOMES': _write_type_parquet(
+                tmp_path, 'EXOMES', {ces_only: 1.0, nba_ces: 1.0, all_three: 1.0}),
+            'WGS': _write_type_parquet(tmp_path, 'WGS', {all_three: 1.0}),
+        }
+        out = report_gen.generate_variant_report(files, str(tmp_path), 'job')
+        report = pd.read_csv(out['variant_report'], dtype=str,
+                             keep_default_na=False).set_index('GP2ID')
+
+        assert report.loc[ces_only, 'Data_type'] == 'CES'
+        assert report.loc[ces_only, 'comment'] == 'High-confidence CES variant calls'
+        assert report.loc[nba_ces, 'Data_type'] == 'NBA, CES'
+        assert report.loc[nba_ces, 'comment'] == 'High-confidence variant call, CES-validated'
+        # All three modalities: the WGS verdict stands
+        assert report.loc[all_three, 'Data_type'] == 'NBA, CES, WGS'
+        assert report.loc[all_three, 'comment'] == 'High-confidence variant call, WGS-validated'
+        # "EXOMES" must not survive anywhere in the report
+        assert not report.astype(str).apply(
+            lambda col: col.str.contains('EXOMES')).any().any()
+
+    def test_ces_primary_rows_have_no_concordance(self, report_gen, tmp_path):
+        """wgs_carrier_concordance is the NBA-vs-WGS rate; CES rows stay blank."""
+        files = {
+            'EXOMES': _write_type_parquet(
+                tmp_path, 'EXOMES', {'MOCK_EUR_P001': 1.0, 'MOCK_EUR_P002': 1.0}),
+            'WGS': _write_type_parquet(
+                tmp_path, 'WGS', {'MOCK_EUR_P001': 1.0},
+                non_carriers=['MOCK_EUR_P002']),
+        }
+        out = report_gen.generate_variant_report(files, str(tmp_path), 'job')
+        report = pd.read_csv(out['variant_report'], dtype=str, keep_default_na=False)
+
+        ces_rows = report[report.Data_type.str.startswith('CES')]
+        assert len(ces_rows) > 0
+        assert (ces_rows.wgs_carrier_concordance == '').all()
 
     def test_report_has_comment_for_every_nba_wgs_row(self, report_gen, tmp_path):
         sample_a, sample_b = 'MOCK_EUR_P001', 'MOCK_EUR_P002'

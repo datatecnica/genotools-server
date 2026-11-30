@@ -39,17 +39,31 @@ CNV_PATHOGENICITY = 'DM, Pathogenic'
 CNV_PATHOGENICITY_SOURCE = 'HGMD, MDSGene'
 # Only 'duplication' of a whole gene is reported as a multiplication; PRKN
 # duplications are always reported heterozygous (no copy-number resolution).
+# --- Report labels ---------------------------------------------------------
+# Internal data type -> the name used in the variant report. Clinical exomes
+# are reported as CES (clinical exome sequencing); the internal name, the
+# parquet filenames and the DataType enum are unchanged.
+REPORT_TYPE_LABELS = {'EXOMES': 'CES'}
+
+
+def report_type_label(data_type: str) -> str:
+    """Report-facing name for an internal data type."""
+    return REPORT_TYPE_LABELS.get(data_type, data_type)
+
+
 # --- Confidence comments ---------------------------------------------------
 # Short code -> the text written to the report's "comment" column.
 VARIANT_COMMENTS = {
     'wgs_only':      "High-confidence WGS variant calls",
     'nba_wgs_valid': "High-confidence variant call, WGS-validated",
+    'ces_only':      "High-confidence CES variant calls",
+    'nba_ces_valid': "High-confidence variant call, CES-validated",
     'nba_high':      "High-confidence NBA variant call",
     'nba_medium':    "Medium-confidence NBA variant call",
     'nba_low':       "CAUTION Low-confidence NBA variant call",
     'nba_very_low':  "CAUTION Very low-confidence NBA variant call",
     'nba_no_wgs':    "CAUTION NBA call only, no WGS data available",
-    'nba_likely_fp': "CAUTION Likely false positive, not validated with WGS",
+    'nba_likely_fp': "CAUTION Likely false positive, not validated with CES or WGS",
 }
 
 # NBA-only concordance bands: code -> inclusive lower bound, as a fraction.
@@ -70,25 +84,30 @@ def assign_variant_comment(
     df: pd.DataFrame,
     concordance=None,
     data_type_col: str = 'Data_type',
-    validated_col: str = 'validated_by_wgs',
+    validated_col: str = 'validated_by_ces_or_wgs',
     concordance_col: str = 'wgs_carrier_concordance',
     variant_col: str = 'Variant_Name',
 ) -> pd.Series:
     """Classify each carrier row into a confidence comment.
 
     Precedence, highest first:
-      1. Called by WGS only                   -> wgs_only
-      2. Called by NBA and WGS (validated)    -> nba_wgs_valid
-      3. NBA only, validated_by_wgs is FALSE  -> nba_likely_fp
-      4. NBA only, concordance == 0%          -> nba_likely_fp
-      5. NBA only, concordance missing        -> nba_no_wgs
-      6. NBA only, concordance banded         -> nba_high / medium / low / very_low
+      1. Called by WGS (with or without CES)  -> wgs_only / nba_wgs_valid
+      2. Called by CES only                   -> ces_only
+      3. Called by NBA and CES, no WGS        -> nba_ces_valid
+      4. NBA only, validated flag is FALSE    -> nba_likely_fp
+      5. NBA only, concordance == 0%          -> nba_likely_fp
+      6. NBA only, concordance missing        -> nba_no_wgs
+      7. NBA only, concordance banded         -> nba_high / medium / low / very_low
 
-    Rules 3 and 4 outrank the bands deliberately: individual-level WGS evidence
+    WGS outranks CES throughout: where a row was called by CES and WGS, or by
+    all three modalities, the WGS verdict stands because it remains the
+    highest-confidence call.
+
+    Rules 4 and 5 outrank the bands deliberately: individual-level evidence
     against a call is stronger than the variant-level concordance rate.
 
-    Rows called only by EXOMES or IMPUTED match neither NBA nor WGS and are left
-    blank, since the bands are defined against WGS concordance.
+    Rows called only by IMPUTED match none of the rules and are left blank,
+    since the bands are defined against WGS concordance.
 
     Args:
         df: Report rows, using the renamed (output) column names.
@@ -105,12 +124,15 @@ def assign_variant_comment(
         # Plain numpy bools: a nullable NA inside a mask condition counts as True
         return series.fillna(False).to_numpy(dtype=bool)
 
-    dt = df[data_type_col].astype('string').str.upper()
+    # Accept either the report label (CES) or the internal name (EXOMES)
+    dt = (df[data_type_col].astype('string').str.upper()
+          .str.replace('EXOMES', 'CES', regex=False))
     has_nba = _bools(dt.str.contains('NBA', na=False))
     has_wgs = _bools(dt.str.contains('WGS', na=False))
+    has_ces = _bools(dt.str.contains('CES', na=False))
     nba_only = has_nba & ~has_wgs
 
-    # validated_by_wgs is True / False / NA, and may arrive as bool or as text
+    # The validated flag is True / False / NA, and may arrive as bool or as text
     validated_false = _bools(
         df[validated_col].astype('string').str.strip().str.lower().isin(['false'])
     )
@@ -135,6 +157,9 @@ def assign_variant_comment(
     code = code.mask(nba_only & ~conc_known, 'nba_no_wgs')
     code = code.mask(nba_only & conc_known & (conc_val == 0.0), 'nba_likely_fp')
     code = code.mask(nba_only & validated_false, 'nba_likely_fp')
+    # CES outranks the NBA bands, and WGS outranks CES
+    code = code.mask(has_nba & has_ces & ~has_wgs, 'nba_ces_valid')
+    code = code.mask(has_ces & ~has_nba & ~has_wgs, 'ces_only')
     code = code.mask(has_nba & has_wgs, 'nba_wgs_valid')
     code = code.mask(has_wgs & ~has_nba, 'wgs_only')
 
@@ -554,9 +579,10 @@ class LocusReportGenerator:
 
         Produces one row per carrier per variant with columns matching the
         standard variant report template.  All available data types (NBA, WGS,
-        clinical EXOMES and IMPUTED) are merged into a single table; a
-        ``validated_by_wgs`` flag marks variants also found in WGS for the
-        same sample.
+        clinical exomes and IMPUTED) are merged into a single table; a
+        ``validated_by_ces_or_wgs`` flag marks NBA calls that CES or WGS
+        confirmed for the same sample. Clinical exomes are labelled ``CES``
+        throughout the report.
 
         Args:
             parquet_files: Dict mapping data type string to parquet file path.
@@ -573,7 +599,7 @@ class LocusReportGenerator:
         # ``Data_type``. NBA leads so the NBA probe name is retained, then the
         # remaining candidate sources. WGS is last because it acts as the
         # validator: anchoring the row on the candidate source is what makes
-        # validated_by_wgs and wgs_carrier_concordance meaningful. WGS supplies
+        # validated_by_ces_or_wgs and wgs_carrier_concordance meaningful. WGS supplies
         # the row only when it is the sole source that called the carrier.
         REPORT_TYPES = ('NBA', 'EXOMES', 'IMPUTED', 'WGS')
         source_rank = {t: i for i, t in enumerate(REPORT_TYPES)}
@@ -582,6 +608,7 @@ class LocusReportGenerator:
         # --- Build per-data-type carrier DataFrames ---
         dfs_by_type: Dict[str, pd.DataFrame] = {}
         wgs_sample_ids: set = set()
+        ces_sample_ids: set = set()
         metadata_cols = ['chromosome', 'variant_id', '(C)M', 'position',
                          'counted_allele', 'alt_allele', 'harmonization_action', 'snp_list_id',
                          'pgen_a1', 'pgen_a2', 'data_type', 'source_file', 'ancestry',
@@ -600,13 +627,17 @@ class LocusReportGenerator:
                 continue
 
             # Capture all WGS sample IDs before filtering to carriers.
-            # Restricted to master-key samples so the validated_by_wgs and
+            # Restricted to master-key samples so the validated_by_ces_or_wgs and
             # wgs_carrier_concordance denominators describe the same cohort as
             # the rows the report keeps.
-            if data_type == 'WGS':
-                wgs_sample_ids = set(c for c in df.columns if c not in metadata_cols)
+            if data_type in ('WGS', 'EXOMES'):
+                cohort = set(c for c in df.columns if c not in metadata_cols)
                 if self._master_key_ids:
-                    wgs_sample_ids &= self._master_key_ids
+                    cohort &= self._master_key_ids
+                if data_type == 'WGS':
+                    wgs_sample_ids = cohort
+                else:
+                    ces_sample_ids = cohort
 
             # Apply best-probe filter for NBA
             if data_type == 'NBA' and self.probe_selector.has_probe_selection():
@@ -673,30 +704,31 @@ class LocusReportGenerator:
         # Data_type lists every source that called this carrier, in preference
         # order — so the first entry is always the row's primary source
         mask_labels = {
-            m: ', '.join(t for t in REPORT_TYPES if m & source_bit[t])
+            m: ', '.join(report_type_label(t) for t in REPORT_TYPES if m & source_bit[t])
             for m in range(1, 1 << len(REPORT_TYPES))
         }
         all_carriers['Data_type'] = source_mask.map(mask_labels)
 
-        # True: WGS confirms a carrier called by another data type;
-        # False: WGS data exists but does not call it; None: no WGS data
-        if wgs_sample_ids:
-            wgs_bit = source_bit['WGS']
-            candidate_bits = sum(source_bit.values()) - wgs_bit
-            validated = ((source_mask & wgs_bit) != 0) & ((source_mask & candidate_bits) != 0)
-            all_carriers['validated_by_wgs'] = validated.astype(object)
-            no_wgs = ~all_carriers['GP2ID'].isin(wgs_sample_ids)
-            all_carriers.loc[no_wgs, 'validated_by_wgs'] = None
-        else:
-            all_carriers['validated_by_wgs'] = None
+        # validated_by_ces_or_wgs: was the NBA call confirmed by CES or WGS?
+        #   True  - CES or WGS also called this sample a carrier
+        #   False - the sample has CES or WGS data, but neither called it
+        #   None  - not an NBA call, or no second modality to check against
+        # Only NBA rows are judged: a CES-only or WGS-only row has nothing to
+        # validate, which is the "only one data type available" case.
+        validator_bits = source_bit['WGS'] | source_bit['EXOMES']
+        is_nba_row = (source_mask & source_bit['NBA']) != 0
+        has_validator_data = all_carriers['GP2ID'].isin(wgs_sample_ids | ces_sample_ids)
+
+        all_carriers['validated_by_ces_or_wgs'] = None
+        all_carriers.loc[is_nba_row & has_validator_data, 'validated_by_ces_or_wgs'] = False
+        all_carriers.loc[
+            is_nba_row & ((source_mask & validator_bits) != 0), 'validated_by_ces_or_wgs'
+        ] = True
 
         # One row per (GP2ID, snp_list_id); keep the highest-ranked source
         report = all_carriers.drop_duplicates(
             subset=['GP2ID', 'snp_list_id'], keep='first'
         ).copy()
-
-        # validated_by_wgs is not applicable for WGS-only rows (the source IS WGS)
-        report.loc[report['Data_type'] == 'WGS', 'validated_by_wgs'] = None
 
         # --- Add SNP list metadata ---
         meta_cols = ['snp_list_id', 'hg38', 'aa_change', 'moi', 'rsid',
@@ -764,9 +796,12 @@ class LocusReportGenerator:
                 wgs_set = wgs_carriers.get(grp.name, set())
                 return len(source_set & wgs_set) / len(source_set)
 
+            # EXOMES/CES is excluded: this column reports concordance between
+            # a candidate call and WGS, and the report describes it as the
+            # NBA-vs-WGS rate, so CES-primary rows are left blank.
             concordance_by_source: Dict[str, pd.Series] = {}
             for source in REPORT_TYPES:
-                if source == 'WGS' or source not in dfs_by_type:
+                if source in ('WGS', 'EXOMES') or source not in dfs_by_type:
                     continue
                 source_rows = all_carriers[
                     (all_carriers['_source'] == source)
@@ -790,7 +825,7 @@ class LocusReportGenerator:
         is_cnv = report['_is_cnv'] if '_is_cnv' in report.columns else pd.Series(False, index=report.index)
         is_cnv = is_cnv.eq(True)
         if is_cnv.any():
-            report.loc[is_cnv, 'validated_by_wgs'] = None
+            report.loc[is_cnv, 'validated_by_ces_or_wgs'] = None
             report.loc[is_cnv, 'wgs_carrier_concordance'] = None
 
         # Capture per-source row counts before _source is dropped
@@ -814,7 +849,7 @@ class LocusReportGenerator:
         })
 
         # --- Confidence comment ---
-        # Derived from Data_type / validated_by_wgs / wgs_carrier_concordance, so
+        # Derived from Data_type / validated_by_ces_or_wgs / wgs_carrier_concordance, so
         # it must run after the rename. CNV rows are pinned explicitly: they are
         # NBA-only calls this pipeline never validates against WGS, which is the
         # same bucket the classifier assigns them, but stating it keeps the intent
@@ -828,14 +863,14 @@ class LocusReportGenerator:
         if n_uncommented:
             self.logger.warning(
                 f"{n_uncommented:,} report rows have no confidence comment "
-                f"(called only by EXOMES/IMPUTED, which the comment bands do not cover)"
+                f"(called only by IMPUTED, which the comment bands do not cover)"
             )
 
         output_cols = [
             'study', 'GP2ID', 'Ancestry', 'Gene', 'Variant_ID', 'Variant_Name', 'AA_change', 'rsID',
             'NBA_probe_name', 'Zygosity', 'MOI', 'Data_type', 'Pathogenicity',
             'Pathogenicity_source', 'Variant_interpretation',
-            'potential_biallelic', 'validated_by_wgs', 'wgs_carrier_concordance', 'comment',
+            'potential_biallelic', 'validated_by_ces_or_wgs', 'wgs_carrier_concordance', 'comment',
         ]
         report = report[[c for c in output_cols if c in report.columns]]
 
@@ -848,7 +883,10 @@ class LocusReportGenerator:
         out_path = Path(output_dir) / f"{job_name}_variant_report.csv"
         report.to_csv(out_path, index=False)
 
-        n_validated = int(report['validated_by_wgs'].sum()) if 'validated_by_wgs' in report.columns else 0
+        n_validated = (
+            int(report['validated_by_ces_or_wgs'].eq(True).sum())
+            if 'validated_by_ces_or_wgs' in report.columns else 0
+        )
         n_biallelic = int(report['potential_biallelic'].eq(True).sum()) if 'potential_biallelic' in report.columns else 0
         by_source = ', '.join(
             f"{src}={count:,}" for src, count in primary_source_counts.items()
@@ -856,7 +894,7 @@ class LocusReportGenerator:
         self.logger.debug(
             f"Saved variant report: {out_path} "
             f"({len(report):,} carrier records, "
-            f"{n_validated:,} WGS-validated, "
+            f"{n_validated:,} CES/WGS-validated, "
             f"{n_biallelic:,} potential biallelic; "
             f"{int(is_cnv.sum()):,} CNV; "
             f"primary source {by_source})"
@@ -1159,7 +1197,7 @@ class LocusReportGenerator:
 
         The variant report calls this before merging data types, so the rows are
         gone prior to every derived column being computed: the Data_type source
-        mask, validated_by_wgs, the potential_biallelic compound-het counts and
+        mask, validated_by_ces_or_wgs, the potential_biallelic compound-het counts
         the per-variant wgs_carrier_concordance denominators all describe only
         samples the master key knows.
 
