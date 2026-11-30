@@ -118,9 +118,11 @@ python run_carriers_pipeline.py --release 11 --output /path/to/output
 --release INT            GP2 release version (required, e.g. 11, 12)
 --job-name TEXT          Job name for output files (default: carriers_analysis)
 --ancestries [list]      Ancestries to process (default: all 11)
---data-types [list]      Data types: NBA, WGS, IMPUTED, EXOMES (default: all four)
---nba-path PATH          Override base path for NBA files (e.g. R12 custom layout)
---wgs-path PATH          Override base path for WGS files (e.g. R12 joint-calling layout)
+--data-types [list]      Data types: NBA, WGS, IMPUTED, EXOMES (default: NBA WGS EXOMES; IMPUTED is opt-in)
+--nba-path PATH          Override base path for NBA files (directory holding per-ancestry subdirs; fileset basename auto-detected)
+--wgs-path PATH          Override base path for WGS files (directory holding per-ancestry subdirs; fileset names auto-detected)
+--imputed-path PATH      Override base path for IMPUTED files (directory holding per-ancestry subdirs; fileset names auto-detected)
+--exomes-path PATH       Override base path for clinical exome files (directory holding per-chromosome filesets; names auto-detected)
 --geno RATE              Max per-variant missingness for PLINK --geno filter (e.g. 0.05)
 --parallel               Enable parallel processing (default: True)
 --max-workers INT        Maximum parallel workers (default: auto from RAM)
@@ -276,12 +278,16 @@ results/release12/
 - Metadata columns first, then sorted sample columns
 
 **_variant_report.csv** - Per-sample clinician-facing carrier report:
-- One row per carrier per variant (NBA and WGS only)
-- Columns: GP2ID, Ancestry, Gene, Variant_ID, AA_change, rsID, NBA_probe_name, Zygosity, MOI, Data_type, Pathogenicity, Pathogenicity_source, Variant_interpretation, potential_comp_het, validated_by_wgs
-- `Data_type` shows `NBA`, `WGS`, or `NBA, WGS` (cross-validated)
-- `validated_by_wgs`: True if variant found in both NBA and WGS for the same sample
-- `potential_comp_het`: True if sample has ≥2 het variants in an AR gene
-- Only best-performing NBA probe included per variant (via probe selection)
+- One row per carrier per variant, covering every requested data type (NBA, EXOMES, WGS by default; IMPUTED when requested)
+- Columns: study, GP2ID, Ancestry, Gene, Variant_ID, Variant_Name, AA_change, rsID, NBA_probe_name, Zygosity, MOI, Data_type, Pathogenicity, Pathogenicity_source, Variant_interpretation, potential_biallelic, validated_by_wgs, wgs_carrier_concordance, comment
+- `comment`: confidence classification per row, derived from `Data_type`, `validated_by_wgs` and `wgs_carrier_concordance`. Note `wgs_carrier_concordance` is computed from the samples in *that run*, so on a cohort subset it is not a GP2-wide rate.
+- `--cnv-path DIR` folds exonic CNV calls (PRKN deletions/duplications, SNCA multiplications) into this report as extra rows with `Variant_ID=NA`. Non-exonic calls are excluded. A heterozygous PRKN CNV counts toward compound heterozygosity alongside PRKN SNVs.
+- `Data_type` lists every source that called the carrier, in precedence order `NBA, EXOMES, IMPUTED, WGS` (e.g. `EXOMES, WGS`); the first entry is the row's primary source
+- `validated_by_wgs`: True if the variant is also called by WGS for the same sample
+- `wgs_carrier_concordance`: per-variant confirmation rate for the row's primary source against WGS
+- `potential_biallelic`: True if sample is hom, or has ≥2 het variants, in an AR gene. Blank for purely dominant/risk MOI (AD, XLD, risk), where biallelic status does not apply
+- Only best-performing NBA probe included per variant
+- See [OUTPUT_DICTIONARY.md](OUTPUT_DICTIONARY.md) for full column semantics (via probe selection)
 
 **_probe_selection.json** - Probe quality validation:
 - Per-mutation analysis with quality metrics
@@ -308,12 +314,16 @@ results/release12/
 **IMPUTED**
 - Format: `chr{chrom}_{ancestry}_release{version}_vwb.{pgen|pvar|psam}`
 - Example: `chr1_AAC_release10_vwb.pgen`
+- Layout: `{base}/{ancestry}/chr{N}_{ancestry}_release{version}_vwb.*`, where `{base}` defaults to
+  `imputed_genotypes` under the release directory and is overridable with `--imputed-path`
 - Processing: Multi-chromosome with automatic combination
 - Note: Contains dosage values (0.0-2.0) instead of discrete genotypes
 
 **EXOMES (Clinical Exomes)**
-- Format: `clinical_exomes/deepvariant_joint_calling/plink/all_chrs.{pgen|pvar|psam}`
-- Processing: Single consolidated file (like WGS, not split by ancestry)
+- R11+ format: `clinical_exomes/plink/chr{N}.{pgen|pvar|psam}`
+- Legacy format: `clinical_exomes/deepvariant_joint_calling/plink/chr{N}.{pgen|pvar|psam}`
+- Processing: Per-chromosome, not split by ancestry
+- Layout auto-detected; use `--exomes-path` to point at a non-standard directory
 - Availability: Release 8+ only
 
 ## Architecture
@@ -384,6 +394,15 @@ SNP List: ~/gcs_mounts/genotools_server/precision_med/summary_data/precision_med
 
 ## Changelog
 
+### August 2026 Update
+
+**Variant report covers all data types**: `{job_name}_variant_report.csv` now includes
+clinical EXOMES and IMPUTED carriers alongside NBA and WGS, in the same row format
+- `Data_type` lists every calling source in precedence order (`NBA, EXOMES, IMPUTED, WGS`)
+- `validated_by_wgs` now applies to any non-WGS source, not just NBA
+- `wgs_carrier_concordance` is computed per source, so each row reports the rate for its own primary source (previously WGS-only rows carried the NBA rate; they are now `None`)
+- IMPUTED carriers are thresholded at `dosage_het_min` so near-zero dosages are not reported
+
 ### March 2026 Update
 
 **Per-sample variant report**: New clinician-facing output (`{job_name}_variant_report.csv`)
@@ -392,7 +411,7 @@ SNP List: ~/gcs_mounts/genotools_server/precision_med/summary_data/precision_med
 - Flags potential compound heterozygotes (`potential_comp_het`) in AR genes
 - Only includes best NBA probe per variant
 
-**R12 path overrides**: `--nba-path` and `--wgs-path` CLI args for non-standard release layouts
+**R12 path overrides**: `--nba-path`, `--wgs-path`, `--imputed-path`, and `--exomes-path` CLI args for non-standard release layouts
 
 **PLINK QC filter**: `--geno RATE` applies PLINK `--geno` during extraction to remove high-missingness variants before they enter the pipeline
 

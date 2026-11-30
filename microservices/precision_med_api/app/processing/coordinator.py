@@ -1681,7 +1681,7 @@ class ExtractionCoordinator:
         Args:
             output_dir: Directory containing parquet files
             output_name: Base name for files (e.g., 'release12')
-            data_types: Data types available (NBA and WGS are used; others ignored)
+            data_types: Data types to include (NBA, WGS, EXOMES, IMPUTED)
 
         Returns:
             Dictionary with key 'variant_report' mapping to CSV path, or None if failed
@@ -1689,11 +1689,9 @@ class ExtractionCoordinator:
         try:
             from .locus_report_generator import LocusReportGenerator
 
-            # Build parquet file map (variant report only uses NBA and WGS)
+            # Build parquet file map — every data type contributes carrier rows
             parquet_files = {}
             for data_type in data_types:
-                if data_type.name not in ('NBA', 'WGS'):
-                    continue
                 parquet_path = os.path.join(output_dir, f"{output_name}_{data_type.name}.parquet")
                 if os.path.exists(parquet_path):
                     parquet_files[data_type.name] = parquet_path
@@ -1701,7 +1699,7 @@ class ExtractionCoordinator:
                     logger.warning(f"{data_type.name} parquet file not found: {parquet_path}")
 
             if not parquet_files:
-                logger.warning("No NBA or WGS parquet files found for variant report generation")
+                logger.warning("No parquet files found for variant report generation")
                 return None
 
             # Check for probe selection file (used to filter NBA to best probe)

@@ -91,8 +91,8 @@ Examples:
         type=str,
         nargs='+',
         choices=['NBA', 'WGS', 'IMPUTED', 'EXOMES'],
-        default=['NBA', 'WGS', 'IMPUTED', 'EXOMES'],
-        help='Data types to process (default: all four - NBA, WGS, IMPUTED, EXOMES)'
+        default=['NBA', 'WGS', 'EXOMES'],
+        help='Data types to process (default: NBA, WGS, EXOMES). IMPUTED is opt-in: pass it explicitly to include imputed genotypes.'
     )
     parser.add_argument(
         '--release',

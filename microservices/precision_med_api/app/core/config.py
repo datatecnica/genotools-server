@@ -1,7 +1,46 @@
+import glob
+import logging
 import os
-from typing import List, Dict, Optional
+import re
+from typing import List, Dict, Optional, Sequence, Tuple
 from pydantic import BaseModel, Field, field_validator, ConfigDict
-from functools import cached_property
+from functools import cached_property, lru_cache
+
+logger = logging.getLogger(__name__)
+
+# Chromosome aliases: a file may spell mitochondrial DNA either way
+_CHROM_ALIASES = {"MT": ("MT", "M")}
+
+
+@lru_cache(maxsize=512)
+def _pgen_basenames(directory: str) -> Tuple[str, ...]:
+    """Basenames (extension stripped) of every .pgen file in `directory`.
+
+    Cached per directory for the life of the process: PLINK filesets do not
+    appear or vanish mid-run, and these directories live on gcsfuse mounts
+    where a listing is far from free.
+    """
+    try:
+        return tuple(sorted(
+            name[:-len(".pgen")] for name in os.listdir(directory)
+            if name.endswith(".pgen")
+        ))
+    except OSError:
+        return ()
+
+
+def _matches_chromosome(basename: str, chrom: str) -> bool:
+    """True when `basename` carries a chr token for `chrom`.
+
+    Matches chr1, CHR1, chr01, gp2_chr1_EUR, chr1_EUR_release13_vwb. Rejects
+    chr19 for chromosome 1 (and chr21/22 for 2) by requiring that no digit
+    follows the token.
+    """
+    for token in _CHROM_ALIASES.get(chrom.upper(), (chrom,)):
+        pattern = rf"(?:^|[^A-Za-z0-9])chr0*{re.escape(token)}(?![0-9])"
+        if re.search(pattern, basename, re.IGNORECASE):
+            return True
+    return False
 
 
 class Settings(BaseModel):
@@ -18,9 +57,26 @@ class Settings(BaseModel):
         default=None,
         description="Override base path for WGS files (e.g. ~/gcs_mounts/gp2_release12/variant_report_files/wgs/joint-calling/plink)"
     )
+    imputed_base_path: Optional[str] = Field(
+        default=None,
+        description="Override base path for IMPUTED files (e.g. ~/gcs_mounts/gp2_release12/variant_report_files/imputed_genotypes)"
+    )
+    exomes_base_path: Optional[str] = Field(
+        default=None,
+        description="Override base path for clinical exome files (e.g. ~/gcs_mounts/gp2_release12/variant_report_files/clinical_exomes/plink)"
+    )
     master_key_path: Optional[str] = Field(
         default=None,
         description="Override path for master key file (e.g. ~/gcs_mounts/gp2_release12/individual_releases/GP2_R12_master_key.txt)"
+    )
+    cnv_path: Optional[str] = Field(
+        default=None,
+        description=(
+            "Path to CNV carrier calls to fold into the variant report: either a "
+            "directory of CSVs or a single CSV. Each file needs GP2ID, Interval "
+            "(gene), Type (deletion/duplication/multiplication) and Exonic columns; "
+            "Exons and Homozygous are used when present."
+        )
     )
     
     # Available ancestries in GP2 data
@@ -79,7 +135,7 @@ class Settings(BaseModel):
     def validate_mnt_path(cls, v: str) -> str:
         return os.path.expanduser(v)
 
-    @field_validator('nba_base_path', 'wgs_base_path', mode='before')
+    @field_validator('nba_base_path', 'wgs_base_path', 'imputed_base_path', 'exomes_base_path', 'cnv_path', mode='before')
     @classmethod
     def validate_override_paths(cls, v: Optional[str]) -> Optional[str]:
         if v is not None:
@@ -228,24 +284,131 @@ class Settings(BaseModel):
         # Fall back to exact path (will fail gracefully later if doesn't exist)
         return exact_path
     
+    def list_pgen_basenames(self, directory: str) -> Tuple[str, ...]:
+        """Basenames of the .pgen filesets in `directory` (empty if unreadable).
+
+        Exposed so preflight checks can ask "does this directory actually hold
+        PLINK files?" with a single directory listing.
+        """
+        return _pgen_basenames(directory)
+
+    def _resolve_chrom_fileset(
+        self,
+        directory: str,
+        chrom: str,
+        preferred_names: Sequence[str],
+        label: str,
+    ) -> str:
+        """Resolve one chromosome's PLINK fileset prefix inside `directory`.
+
+        The names GP2 is known to use are tried first, so the common case costs
+        a single os.path.exists. Only when none of them is present does this
+        fall back to listing the directory and matching any .pgen whose name
+        denotes `chrom`, which is what makes an unfamiliar naming convention
+        work instead of silently yielding nothing.
+
+        Args:
+            directory: Directory holding the per-chromosome filesets.
+            chrom: Chromosome the caller wants.
+            preferred_names: Known basenames, best first.
+            label: Data type name, for log messages only.
+
+        Returns:
+            Path prefix (no extension). Falls back to the first preferred name
+            when the directory holds no fileset for this chromosome, so callers
+            keep reporting a concrete expected path.
+        """
+        for name in preferred_names:
+            if os.path.exists(os.path.join(directory, f"{name}.pgen")):
+                return os.path.join(directory, name)
+
+        matches = [b for b in _pgen_basenames(directory) if _matches_chromosome(b, chrom)]
+        if matches:
+            if len(matches) > 1:
+                logger.warning(
+                    f"{label} chr{chrom}: {len(matches)} candidate filesets in "
+                    f"{directory}, using {matches[0]} "
+                    f"(others: {', '.join(matches[1:])})"
+                )
+            else:
+                logger.debug(
+                    f"{label} chr{chrom}: using discovered fileset "
+                    f"{matches[0]} in {directory}"
+                )
+            return os.path.join(directory, matches[0])
+
+        return os.path.join(directory, preferred_names[0])
+
+    def get_nba_dir(self, ancestry: str) -> str:
+        """Get the directory holding this ancestry's NBA fileset."""
+        base = (
+            self.nba_base_path if self.nba_base_path is not None
+            else os.path.join(self.release_path, "raw_genotypes")
+        )
+        return os.path.join(base, ancestry)
+
+    def nba_filename_candidates(self, ancestry: str) -> List[str]:
+        """Known NBA fileset basenames, in preference order.
+
+        GP2 has shipped the per-ancestry NBA fileset under several names across
+        releases and across the staging / data-return directories:
+
+            GP2_r13_data_return_AAC          data return files
+            AAC_release13_vwb               staging raw_genotypes
+            GP2_r13_v2_gp2id_post_genotools_AAC   older releases
+
+        Preference order only decides which to use when a directory somehow
+        holds more than one; normally exactly one exists.
+        """
+        return [
+            f"GP2_r{self.release}_data_return_{ancestry}",
+            f"{ancestry}_release{self.release}_vwb",
+            f"GP2_r{self.release}_v2_gp2id_post_genotools_{ancestry}",
+        ]
+
     def get_nba_path(self, ancestry: str) -> str:
+        """Get the path prefix (no extension) of this ancestry's NBA fileset.
+
+        The basename is discovered rather than assumed: the known names above
+        are tried first, then any other ``*.pgen`` in the directory. Hardcoding
+        one name meant a --nba-path pointing at a directory that uses a
+        different convention silently yielded zero NBA files - the ancestry
+        directories exist, so nothing complained, and NBA was simply dropped
+        from the extraction plan.
+
+        Returns:
+            Path prefix of the fileset found. When the directory holds no
+            ``.pgen`` at all, the first candidate name is returned so callers
+            keep reporting a concrete expected path.
+        """
         if ancestry not in self.ANCESTRIES:
             raise ValueError(f"Invalid ancestry: {ancestry}. Must be one of {self.ANCESTRIES}")
 
-        if self.nba_base_path is not None:
-            return os.path.join(
-                self.nba_base_path,
-                ancestry,
-                f"GP2_r{self.release}_v2_gp2id_post_genotools_{ancestry}"
-            )
+        ancestry_dir = self.get_nba_dir(ancestry)
+        candidates = self.nba_filename_candidates(ancestry)
 
-        base_path = os.path.join(
-            self.release_path,
-            "raw_genotypes",
-            ancestry,
-            f"{ancestry}_release{self.release}_vwb"
-        )
-        return base_path
+        for name in candidates:
+            if os.path.exists(os.path.join(ancestry_dir, f"{name}.pgen")):
+                return os.path.join(ancestry_dir, name)
+
+        # Unknown naming convention: accept any single .pgen in the directory
+        found = sorted(glob.glob(os.path.join(ancestry_dir, "*.pgen")))
+        if found:
+            if len(found) > 1:
+                logging.getLogger(__name__).warning(
+                    f"NBA {ancestry}: {len(found)} .pgen files in {ancestry_dir}, "
+                    f"using {os.path.basename(found[0])} "
+                    f"(others: {', '.join(os.path.basename(f) for f in found[1:])})"
+                )
+            else:
+                logging.getLogger(__name__).debug(
+                    f"NBA {ancestry}: using discovered fileset "
+                    f"{os.path.basename(found[0])} in {ancestry_dir}"
+                )
+            return found[0][: -len(".pgen")]
+
+        # Nothing there - return the canonical name so errors name a real path
+        return os.path.join(ancestry_dir, candidates[0])
     
     def get_wgs_path(self, ancestry: str, chrom: str) -> str:
         """
@@ -263,19 +426,48 @@ class Settings(BaseModel):
         if chrom not in self.CHROMOSOMES:
             raise ValueError(f"Invalid chromosome: {chrom}. Must be one of {self.CHROMOSOMES}")
 
-        if self.wgs_base_path is not None:
-            return os.path.join(self.wgs_base_path, ancestry, f"chr{chrom}")
-
-        base_path = os.path.join(
-            self.release_path,
-            "wgs",
-            "deepvariant_joint_calling",
-            "plink",
-            ancestry,
-            f"chr{chrom}_{ancestry}_release{self.release}"
+        return self._resolve_chrom_fileset(
+            directory=self.get_wgs_ancestry_dir(ancestry),
+            chrom=chrom,
+            preferred_names=[
+                f"chr{chrom}",
+                f"chr{chrom}_{ancestry}_release{self.release}",
+                f"chr{chrom}_{ancestry}_release{self.release}_vwb",
+            ],
+            label="WGS",
         )
-        return base_path
+
+    def get_wgs_ancestry_dir(self, ancestry: str) -> str:
+        """
+        Get the directory holding one ancestry's per-chromosome WGS PLINK files.
+
+        Some layouts nest the file sets in a 'plink' subdirectory under each ancestry
+        ({base}/{ancestry}/plink/chr{chrom}) rather than placing them directly in it
+        ({base}/{ancestry}/chr{chrom}). The extra level is used when present.
+        """
+        if self.wgs_base_path is not None:
+            ancestry_dir = os.path.join(self.wgs_base_path, ancestry)
+        else:
+            ancestry_dir = os.path.join(
+                self.release_path,
+                "wgs",
+                "deepvariant_joint_calling",
+                "plink",
+                ancestry
+            )
+
+        nested = os.path.join(ancestry_dir, "plink")
+        if os.path.isdir(nested):
+            return nested
+        return ancestry_dir
     
+    def get_imputed_base_dir(self) -> str:
+        """Get the directory holding per-ancestry IMPUTED subdirectories."""
+        if self.imputed_base_path is not None:
+            return self.imputed_base_path
+
+        return os.path.join(self.release_path, "imputed_genotypes")
+
     def get_imputed_path(self, ancestry: str, chrom: str) -> str:
         if ancestry not in self.ANCESTRIES:
             raise ValueError(f"Invalid ancestry: {ancestry}. Must be one of {self.ANCESTRIES}")
@@ -283,13 +475,55 @@ class Settings(BaseModel):
         if chrom not in self.CHROMOSOMES:
             raise ValueError(f"Invalid chromosome: {chrom}. Must be one of {self.CHROMOSOMES}")
 
-        base_path = os.path.join(
-            self.release_path,
-            "imputed_genotypes",
-            ancestry,
-            f"chr{chrom}_{ancestry}_release{self.release}_vwb"
+        return self._resolve_chrom_fileset(
+            directory=os.path.join(self.get_imputed_base_dir(), ancestry),
+            chrom=chrom,
+            preferred_names=[
+                f"chr{chrom}_{ancestry}_release{self.release}_vwb",
+                f"chr{chrom}_{ancestry}_release{self.release}",
+                f"chr{chrom}",
+            ],
+            label="IMPUTED",
         )
-        return base_path
+
+    def get_exomes_base_dir(self, require_exists: bool = False) -> Optional[str]:
+        """
+        Get the directory holding clinical exome PLINK files (chr{N}.{pgen|pvar|psam}).
+
+        Args:
+            require_exists: If True, return None when no candidate directory exists
+
+        Returns:
+            Base directory path, or None if require_exists and nothing was found
+        """
+        # Explicit override wins over release-layout detection
+        if self.exomes_base_path is not None:
+            if require_exists and not os.path.isdir(self.exomes_base_path):
+                return None
+            return self.exomes_base_path
+
+        # Try new structure first (release 11+): clinical_exomes/plink/
+        new_base_dir = os.path.join(
+            self.release_path,
+            "clinical_exomes",
+            "plink"
+        )
+
+        # Legacy structure: clinical_exomes/deepvariant_joint_calling/plink/
+        legacy_base_dir = os.path.join(
+            self.release_path,
+            "clinical_exomes",
+            "deepvariant_joint_calling",
+            "plink"
+        )
+
+        # Determine which base directory exists
+        if os.path.isdir(new_base_dir):
+            return new_base_dir
+        if os.path.isdir(legacy_base_dir):
+            return legacy_base_dir
+
+        return None if require_exists else legacy_base_dir
 
     def get_exomes_path(self, chrom: str) -> str:
         """
@@ -311,28 +545,16 @@ class Settings(BaseModel):
         if chrom not in self.CHROMOSOMES:
             raise ValueError(f"Invalid chromosome: {chrom}. Must be one of {self.CHROMOSOMES}")
 
-        # Try new structure first (release 11+): clinical_exomes/plink/
-        new_base_dir = os.path.join(
-            self.release_path,
-            "clinical_exomes",
-            "plink"
+        return self._resolve_chrom_fileset(
+            directory=self.get_exomes_base_dir(),
+            chrom=chrom,
+            preferred_names=[
+                f"chr{chrom}",
+                f"chr{chrom}_release{self.release}",
+                f"chr{chrom}_release{self.release}_vwb",
+            ],
+            label="EXOMES",
         )
-
-        # Legacy structure: clinical_exomes/deepvariant_joint_calling/plink/
-        legacy_base_dir = os.path.join(
-            self.release_path,
-            "clinical_exomes",
-            "deepvariant_joint_calling",
-            "plink"
-        )
-
-        # Determine which base directory exists
-        if os.path.isdir(new_base_dir):
-            base_dir = new_base_dir
-        else:
-            base_dir = legacy_base_dir
-
-        return os.path.join(base_dir, f"chr{chrom}")
 
     def list_available_exomes_chromosomes(self, filter_by_snp_list: bool = True) -> List[str]:
         """List available chromosomes for EXOMES data."""
@@ -340,27 +562,8 @@ class Settings(BaseModel):
         if int(self.release) < 8:
             return []
 
-        # Try new structure first (release 11+): clinical_exomes/plink/
-        new_base_dir = os.path.join(
-            self.release_path,
-            "clinical_exomes",
-            "plink"
-        )
-
-        # Legacy structure: clinical_exomes/deepvariant_joint_calling/plink/
-        legacy_base_dir = os.path.join(
-            self.release_path,
-            "clinical_exomes",
-            "deepvariant_joint_calling",
-            "plink"
-        )
-
-        # Determine which base directory exists
-        if os.path.isdir(new_base_dir):
-            base_dir = new_base_dir
-        elif os.path.isdir(legacy_base_dir):
-            base_dir = legacy_base_dir
-        else:
+        base_dir = self.get_exomes_base_dir(require_exists=True)
+        if base_dir is None:
             return []
 
         # Use SNP-based chromosome filtering by default
@@ -368,8 +571,8 @@ class Settings(BaseModel):
 
         available = []
         for chrom in chromosomes_to_check:
-            pgen_file = os.path.join(base_dir, f"chr{chrom}.pgen")
-            if os.path.exists(pgen_file):
+            # Via get_exomes_path so an unfamiliar naming convention is found
+            if os.path.exists(self.get_exomes_path(chrom) + ".pgen"):
                 available.append(chrom)
 
         return available
@@ -498,7 +701,7 @@ class Settings(BaseModel):
                 else os.path.join(self.release_path, "raw_genotypes")
             )
         elif data_type == "IMPUTED":
-            base_path = os.path.join(self.release_path, "imputed_genotypes")
+            base_path = self.get_imputed_base_dir()
         else:
             raise ValueError(f"Invalid data type: {data_type}")
 
@@ -529,8 +732,7 @@ class Settings(BaseModel):
             # Use get_wgs_path so any override is automatically respected
             pass
         else:  # IMPUTED
-            base_path = os.path.join(self.release_path, "imputed_genotypes", ancestry)
-            file_pattern = f"chr{{chrom}}_{ancestry}_release{self.release}_vwb.pgen"
+            base_path = os.path.join(self.get_imputed_base_dir(), ancestry)
             if not os.path.exists(base_path):
                 return []
 
@@ -545,10 +747,12 @@ class Settings(BaseModel):
 
         available = []
         for chrom in chromosomes_to_check:
+            # Both go through the path builders, so a directory using an
+            # unfamiliar naming convention is discovered rather than skipped
             if data_type == "WGS":
                 pgen_file = self.get_wgs_path(ancestry, chrom) + ".pgen"
             else:
-                pgen_file = os.path.join(base_path, file_pattern.format(chrom=chrom))
+                pgen_file = self.get_imputed_path(ancestry, chrom) + ".pgen"
             if os.path.exists(pgen_file):
                 available.append(chrom)
 

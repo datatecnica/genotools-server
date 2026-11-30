@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from datetime import datetime
 
+import numpy as np
 import pandas as pd
 
 from app.core.config import Settings
@@ -21,6 +22,142 @@ from app.models.locus_report import (
 )
 from app.models.analysis import DataType
 from app.utils.probe_selector_loader import ProbeSelectionLoader
+
+
+# --- CNV integration -------------------------------------------------------
+# Per-CNV-type report values, taken from the FINAL_template.csv files.
+# `interp` is Variant_interpretation; `moi` drives potential_biallelic.
+CNV_TYPE_SPECS = {
+    'deletion':       {'moi': 'AR',
+                       'interp': 'Causative/pathogenic for PD/parkinsonism (when biallelic)'},
+    'duplication':    {'moi': 'AR',
+                       'interp': 'Causative/pathogenic for PD/parkinsonism (when biallelic)'},
+    'multiplication': {'moi': 'AD',
+                       'interp': 'Causative/pathogenic for PD/parkinsonism'},
+}
+CNV_PATHOGENICITY = 'DM, Pathogenic'
+CNV_PATHOGENICITY_SOURCE = 'HGMD, MDSGene'
+# Only 'duplication' of a whole gene is reported as a multiplication; PRKN
+# duplications are always reported heterozygous (no copy-number resolution).
+# --- Confidence comments ---------------------------------------------------
+# Short code -> the text written to the report's "comment" column.
+VARIANT_COMMENTS = {
+    'wgs_only':      "High-confidence WGS variant calls",
+    'nba_wgs_valid': "High-confidence variant call, WGS-validated",
+    'nba_high':      "High-confidence NBA variant call",
+    'nba_medium':    "Medium-confidence NBA variant call",
+    'nba_low':       "CAUTION Low-confidence NBA variant call",
+    'nba_very_low':  "CAUTION Very low-confidence NBA variant call",
+    'nba_no_wgs':    "CAUTION NBA call only, no WGS data available",
+    'nba_likely_fp': "CAUTION Likely false positive, not validated with WGS",
+}
+
+# NBA-only concordance bands: code -> inclusive lower bound, as a fraction.
+# 0% and missing are handled separately (nba_likely_fp / nba_no_wgs).
+CONCORDANCE_TIERS = [
+    ('nba_high',     0.80),   # >= 80%
+    ('nba_medium',   0.50),   # 50-79%
+    ('nba_low',      0.20),   # 20-49%
+    ('nba_very_low', 0.00),   # >0 and <20%
+]
+
+# A CNV is an NBA-only call that this pipeline never validates against WGS, so
+# it lands in the same bucket as an NBA SNV with no WGS data available.
+CNV_COMMENT = VARIANT_COMMENTS['nba_no_wgs']
+
+
+def assign_variant_comment(
+    df: pd.DataFrame,
+    concordance=None,
+    data_type_col: str = 'Data_type',
+    validated_col: str = 'validated_by_wgs',
+    concordance_col: str = 'wgs_carrier_concordance',
+    variant_col: str = 'Variant_Name',
+) -> pd.Series:
+    """Classify each carrier row into a confidence comment.
+
+    Precedence, highest first:
+      1. Called by WGS only                   -> wgs_only
+      2. Called by NBA and WGS (validated)    -> nba_wgs_valid
+      3. NBA only, validated_by_wgs is FALSE  -> nba_likely_fp
+      4. NBA only, concordance == 0%          -> nba_likely_fp
+      5. NBA only, concordance missing        -> nba_no_wgs
+      6. NBA only, concordance banded         -> nba_high / medium / low / very_low
+
+    Rules 3 and 4 outrank the bands deliberately: individual-level WGS evidence
+    against a call is stronger than the variant-level concordance rate.
+
+    Rows called only by EXOMES or IMPUTED match neither NBA nor WGS and are left
+    blank, since the bands are defined against WGS concordance.
+
+    Args:
+        df: Report rows, using the renamed (output) column names.
+        concordance: Optional GP2-wide NBA-WGS concordance per variant, as a dict
+            or Series keyed by `variant_col`. Values may be fractions (0-1) or
+            percentages (0-100); the scale is detected. When None, `concordance_col`
+            is used, which is computed from THIS RUN's samples only - for a cohort
+            subset that is not a GP2-wide rate.
+
+    Returns:
+        Series of comment text, NA where no rule applies.
+    """
+    def _bools(series):
+        # Plain numpy bools: a nullable NA inside a mask condition counts as True
+        return series.fillna(False).to_numpy(dtype=bool)
+
+    dt = df[data_type_col].astype('string').str.upper()
+    has_nba = _bools(dt.str.contains('NBA', na=False))
+    has_wgs = _bools(dt.str.contains('WGS', na=False))
+    nba_only = has_nba & ~has_wgs
+
+    # validated_by_wgs is True / False / NA, and may arrive as bool or as text
+    validated_false = _bools(
+        df[validated_col].astype('string').str.strip().str.lower().isin(['false'])
+    )
+
+    if concordance is not None:
+        conc = concordance if isinstance(concordance, pd.Series) else pd.Series(dict(concordance))
+        c = pd.to_numeric(df[variant_col].map(conc), errors='coerce')
+    else:
+        c = pd.to_numeric(df[concordance_col], errors='coerce')
+    if c.notna().any() and c.max() > 1.0:      # percentages -> fractions
+        c = c / 100.0
+
+    conc_known = _bools(c.notna())
+    conc_val = c.fillna(-1.0).to_numpy(dtype=float)
+
+    code = pd.Series(np.nan, index=df.index, dtype='object')
+
+    # Bands first (the highest band wins via the isna guard), then the overrides
+    for tier_code, lower in CONCORDANCE_TIERS:
+        in_band = nba_only & conc_known & (conc_val > 0.0) & (conc_val >= lower)
+        code = code.mask(in_band & _bools(code.isna()), tier_code)
+    code = code.mask(nba_only & ~conc_known, 'nba_no_wgs')
+    code = code.mask(nba_only & conc_known & (conc_val == 0.0), 'nba_likely_fp')
+    code = code.mask(nba_only & validated_false, 'nba_likely_fp')
+    code = code.mask(has_nba & has_wgs, 'nba_wgs_valid')
+    code = code.mask(has_wgs & ~has_nba, 'wgs_only')
+
+    return code.map(VARIANT_COMMENTS)
+
+
+CNV_ALWAYS_HET_TYPES = ('duplication', 'multiplication')
+
+
+def format_cnv_variant(gene: str, cnv_type: str, exons: List[str]) -> Tuple[str, str]:
+    """Build (Variant_Name, AA_change) for one CNV call.
+
+    Every affected exon is listed, so a call spanning exons 2, 3 and 4 becomes
+    ``PRKN_exon2_3_4_deletion`` / ``exons 2, 3, 4 deletion``. A whole-gene
+    multiplication and an exonic call with no exon list get generic names.
+    """
+    if cnv_type == 'multiplication':
+        return f"{gene}_gene_multiplication", 'entire gene multiplication'
+    if exons:
+        label = 'exon' if len(exons) == 1 else 'exons'
+        return (f"{gene}_exon{'_'.join(exons)}_{cnv_type}",
+                f"{label} {', '.join(exons)} {cnv_type}")
+    return f"{gene}_exonic_{cnv_type}", f"exonic {cnv_type}"
 
 
 class LocusReportGenerator:
@@ -38,6 +175,14 @@ class LocusReportGenerator:
 
         # Load reference data
         self.master_key = self._load_master_key()
+        # Sample IDs the master key knows about. Used by the variant report to
+        # drop carriers that have no clinical metadata at all (see
+        # _filter_to_master_key). Empty when the key has no GP2ID column, which
+        # disables the filter rather than dropping everything.
+        self._master_key_ids = (
+            set(self.master_key['GP2ID'].dropna().astype(str))
+            if 'GP2ID' in self.master_key.columns else set()
+        )
         self.extended_clinical = self._load_extended_clinical()
         self.snp_list = self._load_snp_list()
 
@@ -65,7 +210,7 @@ class LocusReportGenerator:
         self.logger.debug(f"Loaded {len(df):,} samples from master key")
 
         # Select relevant columns (including age data for disease duration calculation)
-        cols_to_keep = [c for c in ['GP2ID', 'nba_label', 'nba', 'wgs', 'extended_clinical_data'] if c in df.columns]
+        cols_to_keep = [c for c in ['GP2ID', 'study', 'nba_label', 'nba', 'wgs', 'extended_clinical_data'] if c in df.columns]
 
         # Add wgs_label for WGS ancestry assignment
         if 'wgs_label' in df.columns:
@@ -83,6 +228,128 @@ class LocusReportGenerator:
 
         df = df[cols_to_keep].copy()
         return df
+
+    def _load_cnv_carriers(self) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """Load exonic CNV calls and shape them as variant-report carrier rows.
+
+        Reads every CSV under ``settings.cnv_path`` (a directory or single file).
+        Only exonic calls are reported; non-exonic calls are dropped. Each call
+        becomes a carrier row whose ``snp_list_id`` is the generated Variant_Name,
+        so CNVs flow through the normal report machinery: they get an ancestry
+        from the master key, they are deduplicated per (sample, variant), and a
+        heterozygous PRKN CNV counts toward compound heterozygosity alongside
+        PRKN SNVs.
+
+        Returns:
+            (carriers, metadata) — carriers has one row per sample-CNV; metadata
+            has one row per distinct Variant_Name, ready to concat onto the SNP
+            list used for the report's metadata merge. Both empty when no CNV
+            path is configured.
+        """
+        empty = (pd.DataFrame(), pd.DataFrame())
+        cnv_path = getattr(self.settings, 'cnv_path', None)
+        if not cnv_path:
+            return empty
+
+        root = Path(cnv_path)
+        if not root.exists():
+            self.logger.warning(f"CNV path not found, skipping CNVs: {root}")
+            return empty
+        files = sorted(root.glob('*.csv')) if root.is_dir() else [root]
+        if not files:
+            self.logger.warning(f"No CSV files under CNV path: {root}")
+            return empty
+
+        frames = []
+        for path in files:
+            df = pd.read_csv(path, dtype=str)
+            missing = {'GP2ID', 'Interval', 'Type', 'Exonic'} - set(df.columns)
+            if missing:
+                self.logger.warning(
+                    f"Skipping CNV file {path.name}: missing columns {sorted(missing)}"
+                )
+                continue
+
+            total = len(df)
+            df = df[df['Exonic'].str.strip().str.upper() == 'TRUE'].copy()
+            self.logger.debug(
+                f"{path.name}: {len(df):,} exonic of {total:,} CNV calls"
+            )
+            if df.empty:
+                continue
+            frames.append(df)
+
+        if not frames:
+            return empty
+
+        cnv = pd.concat(frames, ignore_index=True)
+        cnv['Type'] = cnv['Type'].str.strip().str.lower()
+
+        unknown = set(cnv['Type']) - set(CNV_TYPE_SPECS)
+        if unknown:
+            self.logger.warning(f"Dropping CNV calls of unknown type: {sorted(unknown)}")
+            cnv = cnv[cnv['Type'].isin(CNV_TYPE_SPECS)]
+        if cnv.empty:
+            return empty
+
+        def _exons(value) -> List[str]:
+            if pd.isna(value) or not str(value).strip():
+                return []
+            parts = [p.strip() for p in str(value).split(';') if p.strip()]
+            # Numeric sort so "10" follows "9" rather than "1"
+            return sorted(parts, key=lambda p: (not p.isdigit(), int(p) if p.isdigit() else p))
+
+        exons_col = cnv['Exons'] if 'Exons' in cnv.columns else pd.Series([None] * len(cnv))
+        names, aa_changes = [], []
+        for gene, cnv_type, raw_exons in zip(cnv['Interval'], cnv['Type'], exons_col):
+            name, aa = format_cnv_variant(gene, cnv_type, _exons(raw_exons))
+            names.append(name)
+            aa_changes.append(aa)
+
+        # Zygosity: deletions use the Homozygous flag; duplications and
+        # multiplications are always reported heterozygous.
+        if 'Homozygous' in cnv.columns:
+            is_hom = cnv['Homozygous'].fillna('').str.strip().str.upper() == 'TRUE'
+        else:
+            is_hom = pd.Series(False, index=cnv.index)
+        is_hom = is_hom & ~cnv['Type'].isin(CNV_ALWAYS_HET_TYPES)
+
+        carriers = pd.DataFrame({
+            'GP2ID': cnv['GP2ID'].str.strip(),
+            'snp_list_id': names,
+            'gene': cnv['Interval'].values,
+            # Drives Zygosity downstream via the same dosage thresholds as SNVs
+            'genotype': np.where(is_hom, 2.0, 1.0),
+            # Blank NBA_probe_name: a CNV has no probe
+            'variant_id': '',
+            '_source': 'NBA',
+            '_is_cnv': True,
+        })
+        if 'study' in cnv.columns:
+            carriers['study'] = cnv['study'].values
+
+        # Ancestry from the master key, exactly as NBA SNV rows get it
+        key_cols = [c for c in ['GP2ID', 'nba_label', 'wgs_label'] if c in self.master_key.columns]
+        carriers = carriers.merge(self.master_key[key_cols], on='GP2ID', how='left')
+        carriers = self._assign_ancestry_by_datatype(carriers, 'NBA')
+
+        metadata = pd.DataFrame({
+            'snp_list_id': names,
+            'gene': cnv['Interval'].values,
+            'aa_change': aa_changes,
+            'hg38': 'NA',
+            'rsid': '',
+            'moi': [CNV_TYPE_SPECS[t]['moi'] for t in cnv['Type']],
+            'variant_interpretation': [CNV_TYPE_SPECS[t]['interp'] for t in cnv['Type']],
+            'pathogenicity': CNV_PATHOGENICITY,
+            'pathogenicity_source': CNV_PATHOGENICITY_SOURCE,
+        }).drop_duplicates(subset=['snp_list_id']).reset_index(drop=True)
+
+        self.logger.debug(
+            f"Prepared {len(carriers):,} exonic CNV carrier rows "
+            f"({len(metadata):,} distinct CNV variants) from {len(files)} file(s)"
+        )
+        return carriers, metadata
 
     def _load_extended_clinical(self) -> pd.DataFrame:
         """Load extended clinical data file."""
@@ -286,9 +553,10 @@ class LocusReportGenerator:
         """Generate per-sample variant report in clinician-friendly format.
 
         Produces one row per carrier per variant with columns matching the
-        standard variant report template.  NBA and WGS are merged into a
-        single table; a ``validated_by_wgs`` flag marks variants found in
-        both data types for the same sample.
+        standard variant report template.  All available data types (NBA, WGS,
+        clinical EXOMES and IMPUTED) are merged into a single table; a
+        ``validated_by_wgs`` flag marks variants also found in WGS for the
+        same sample.
 
         Args:
             parquet_files: Dict mapping data type string to parquet file path.
@@ -299,7 +567,17 @@ class LocusReportGenerator:
             Dict with key ``"variant_report"`` mapping to the saved CSV path,
             or empty dict if no carrier data was found.
         """
-        REPORT_TYPES = ('NBA', 'WGS')
+        # Preference order. When the same sample carries the same variant in
+        # several data types, the first source listed here supplies the row's
+        # values (probe name, zygosity, ancestry); the rest are recorded in
+        # ``Data_type``. NBA leads so the NBA probe name is retained, then the
+        # remaining candidate sources. WGS is last because it acts as the
+        # validator: anchoring the row on the candidate source is what makes
+        # validated_by_wgs and wgs_carrier_concordance meaningful. WGS supplies
+        # the row only when it is the sole source that called the carrier.
+        REPORT_TYPES = ('NBA', 'EXOMES', 'IMPUTED', 'WGS')
+        source_rank = {t: i for i, t in enumerate(REPORT_TYPES)}
+        source_bit = {t: 1 << i for i, t in enumerate(REPORT_TYPES)}
 
         # --- Build per-data-type carrier DataFrames ---
         dfs_by_type: Dict[str, pd.DataFrame] = {}
@@ -321,9 +599,14 @@ class LocusReportGenerator:
             if df.empty:
                 continue
 
-            # Capture all WGS sample IDs before filtering to carriers
+            # Capture all WGS sample IDs before filtering to carriers.
+            # Restricted to master-key samples so the validated_by_wgs and
+            # wgs_carrier_concordance denominators describe the same cohort as
+            # the rows the report keeps.
             if data_type == 'WGS':
                 wgs_sample_ids = set(c for c in df.columns if c not in metadata_cols)
+                if self._master_key_ids:
+                    wgs_sample_ids &= self._master_key_ids
 
             # Apply best-probe filter for NBA
             if data_type == 'NBA' and self.probe_selector.has_probe_selection():
@@ -331,37 +614,83 @@ class LocusReportGenerator:
 
             # Melt to long format, filter to carriers, join ancestry
             carrier_df = self._join_clinical_data(df, data_type)
+
+            # Drop carriers with no master key entry. Done here, before the
+            # cross-data-type merge, so every derived column is computed from
+            # the retained samples only.
+            carrier_df = self._filter_to_master_key(carrier_df, data_type)
+
+            # IMPUTED may carry dosages rather than hard calls; apply the same
+            # het threshold the locus reports use so near-zero dosages are not
+            # reported as carriers. No-op for discrete 0/1/2 genotypes.
+            if data_type == 'IMPUTED' and not carrier_df.empty:
+                carrier_df = carrier_df[
+                    carrier_df['genotype'] >= self.settings.dosage_het_min
+                ].copy()
+
             if carrier_df.empty:
                 continue
 
             carrier_df['_source'] = data_type
             dfs_by_type[data_type] = carrier_df
 
-        if not dfs_by_type:
+        # --- Fold in CNV calls, if configured ---
+        # Injected before the merge so CNVs share the report's ancestry join,
+        # per-(sample, variant) dedup and compound-heterozygosity logic.
+        cnv_carriers, cnv_metadata = self._load_cnv_carriers()
+        if not cnv_carriers.empty:
+            cnv_carriers = self._filter_to_master_key(cnv_carriers, 'CNV')
+
+        if not dfs_by_type and cnv_carriers.empty:
             self.logger.warning("No carrier data available for variant report")
             return {}
 
-        # --- Merge NBA + WGS into one table ---
-        # Sort so NBA < WGS alphabetically: when deduplicating, NBA row is kept as primary
-        all_carriers = pd.concat(dfs_by_type.values(), ignore_index=True)
-        all_carriers = all_carriers.sort_values('_source').reset_index(drop=True)
-
-        grp = all_carriers.groupby(['GP2ID', 'snp_list_id'])['_source']
-        all_carriers['Data_type'] = grp.transform(
-            lambda x: ', '.join(sorted(x.unique()))
+        # --- Merge all data types into one table ---
+        # Sort by preference rank: when deduplicating, the highest-ranked
+        # source's row is kept as primary
+        all_carriers = pd.concat(
+            list(dfs_by_type.values()) + ([cnv_carriers] if not cnv_carriers.empty else []),
+            ignore_index=True
         )
-        # True: WGS confirms carrier; False: WGS data exists but not a carrier; NaN: no WGS data
+        if '_is_cnv' not in all_carriers.columns:
+            all_carriers['_is_cnv'] = False
+        all_carriers['_is_cnv'] = all_carriers['_is_cnv'].eq(True)
+        all_carriers['_rank'] = all_carriers['_source'].map(source_rank)
+        all_carriers = all_carriers.sort_values('_rank', kind='stable').reset_index(drop=True)
+
+        # Which sources called each (sample, variant), as a bitmask. Zeroing
+        # repeat rows for the same source (multi-probe NBA) turns the group sum
+        # into a bit-OR — a vectorized stand-in for a per-group set union. There
+        # is one group per carrier record, so a Python-level groupby here costs
+        # minutes at release scale where this costs under a second.
+        all_carriers['_bit'] = all_carriers['_source'].map(source_bit)
+        repeat_source = all_carriers.duplicated(
+            subset=['GP2ID', 'snp_list_id', '_source']
+        )
+        all_carriers.loc[repeat_source, '_bit'] = 0
+        source_mask = all_carriers.groupby(['GP2ID', 'snp_list_id'])['_bit'].transform('sum')
+
+        # Data_type lists every source that called this carrier, in preference
+        # order — so the first entry is always the row's primary source
+        mask_labels = {
+            m: ', '.join(t for t in REPORT_TYPES if m & source_bit[t])
+            for m in range(1, 1 << len(REPORT_TYPES))
+        }
+        all_carriers['Data_type'] = source_mask.map(mask_labels)
+
+        # True: WGS confirms a carrier called by another data type;
+        # False: WGS data exists but does not call it; None: no WGS data
         if wgs_sample_ids:
-            all_carriers['validated_by_wgs'] = grp.transform(
-                lambda x: ('WGS' in x.values) and ('NBA' in x.values)
-            )
+            wgs_bit = source_bit['WGS']
+            candidate_bits = sum(source_bit.values()) - wgs_bit
+            validated = ((source_mask & wgs_bit) != 0) & ((source_mask & candidate_bits) != 0)
+            all_carriers['validated_by_wgs'] = validated.astype(object)
             no_wgs = ~all_carriers['GP2ID'].isin(wgs_sample_ids)
-            all_carriers['validated_by_wgs'] = all_carriers['validated_by_wgs'].astype(object)
             all_carriers.loc[no_wgs, 'validated_by_wgs'] = None
         else:
             all_carriers['validated_by_wgs'] = None
 
-        # One row per (GP2ID, snp_list_id); prefer NBA row
+        # One row per (GP2ID, snp_list_id); keep the highest-ranked source
         report = all_carriers.drop_duplicates(
             subset=['GP2ID', 'snp_list_id'], keep='first'
         ).copy()
@@ -373,56 +702,102 @@ class LocusReportGenerator:
         meta_cols = ['snp_list_id', 'hg38', 'aa_change', 'moi', 'rsid',
                      'pathogenicity', 'pathogenicity_source', 'variant_interpretation']
         available = [c for c in meta_cols if c in self.snp_list.columns]
-        report = report.merge(self.snp_list[available], on='snp_list_id', how='left')
+        variant_meta = self.snp_list[available]
+        if not cnv_metadata.empty:
+            # CNV variant names are not in the SNP list, so append their metadata
+            variant_meta = pd.concat(
+                [variant_meta, cnv_metadata[[c for c in available if c in cnv_metadata.columns]]],
+                ignore_index=True
+            )
+        report = report.merge(variant_meta, on='snp_list_id', how='left')
 
         # --- Derived columns ---
         # NBA probe name: the PGEN variant_id for NBA-sourced rows
-        report['NBA_probe_name'] = report.apply(
-            lambda r: r['variant_id'] if r.get('_source') == 'NBA' else '', axis=1
+        report['NBA_probe_name'] = report['variant_id'].where(
+            report['_source'] == 'NBA', ''
         )
 
         # Zygosity (supports both discrete and dosage genotypes)
-        def _zygosity(g):
-            if pd.isna(g):
-                return ''
-            return 'hom' if float(g) >= 1.5 else 'het'
+        genotype = pd.to_numeric(report['genotype'], errors='coerce')
+        report['Zygosity'] = np.where(
+            genotype.isna(), '',
+            np.where(genotype >= self.settings.dosage_hom_min, 'hom', 'het')
+        )
 
-        report['Zygosity'] = report['genotype'].apply(_zygosity)
-
-        # Biallelic: hom in AR gene, or ≥2 het variants in same AR gene per sample
-        report['potential_biallelic'] = False
+        # Biallelic: hom in a recessive gene, or ≥2 het variants in the same
+        # recessive gene per sample. Left blank (NA) where biallelic status is not
+        # a meaningful question - a purely dominant or risk MOI (AD, XLD, risk).
+        # A recessive component means AR or XLR, including compound values such as
+        # "AD, AR" and "risk, (AR)"; those keep an explicit True/False.
+        report['potential_biallelic'] = pd.array([pd.NA] * len(report), dtype='boolean')
         if 'moi' in report.columns:
-            ar_mask = report['moi'].str.contains('AR', na=False)
+            recessive_mask = report['moi'].str.upper().str.contains(
+                r'\b(?:AR|XLR)\b', na=False, regex=True
+            )
+            report.loc[recessive_mask, 'potential_biallelic'] = False
+
             hom_mask = report['Zygosity'] == 'hom'
             het_mask = report['Zygosity'] == 'het'
-            # Homozygous AR variants are biallelic by definition
-            report.loc[report.index[ar_mask & hom_mask], 'potential_biallelic'] = True
-            # Compound het: ≥2 het variants in same AR gene per sample
-            ar_het_idx = report.index[ar_mask & het_mask]
-            if len(ar_het_idx) > 0:
-                counts = report.loc[ar_het_idx].groupby(
+            # Homozygous recessive variants are biallelic by definition
+            report.loc[report.index[recessive_mask & hom_mask], 'potential_biallelic'] = True
+            # Compound het: ≥2 het variants in same recessive gene per sample
+            rec_het_idx = report.index[recessive_mask & het_mask]
+            if len(rec_het_idx) > 0:
+                counts = report.loc[rec_het_idx].groupby(
                     ['GP2ID', 'gene']
                 )['snp_list_id'].transform('count')
-                report.loc[ar_het_idx, 'potential_biallelic'] = counts >= 2
+                report.loc[rec_het_idx, 'potential_biallelic'] = counts >= 2
 
         # --- Per-variant WGS carrier concordance ---
-        # For each snp_list_id: fraction of NBA carriers (that have WGS data) confirmed by WGS
-        if wgs_sample_ids and 'WGS' in dfs_by_type:
+        # For each non-WGS source and snp_list_id: fraction of that source's
+        # carriers (restricted to samples that have WGS data) confirmed by WGS.
+        # Each row gets the rate for its own primary source; WGS-primary rows
+        # get None since WGS is the reference, not a candidate for validation.
+        report['wgs_carrier_concordance'] = None
+        if wgs_sample_ids and 'WGS' in dfs_by_type and 'snp_list_id' in report.columns:
             wgs_carriers = dfs_by_type['WGS'].groupby('snp_list_id')['GP2ID'].apply(set)
-            nba_rows = all_carriers[all_carriers['_source'] == 'NBA'].copy()
-            nba_rows = nba_rows[nba_rows['GP2ID'].isin(wgs_sample_ids)]
 
             def _concordance(grp):
-                nba_set = set(grp['GP2ID'])
-                if not nba_set:
+                source_set = set(grp['GP2ID'])
+                if not source_set:
                     return float('nan')
                 wgs_set = wgs_carriers.get(grp.name, set())
-                return len(nba_set & wgs_set) / len(nba_set)
+                return len(source_set & wgs_set) / len(source_set)
 
-            concordance_map = nba_rows.groupby('snp_list_id').apply(_concordance, include_groups=False)
-            report['wgs_carrier_concordance'] = report['snp_list_id'].map(concordance_map) if 'snp_list_id' in report.columns else None
-        else:
-            report['wgs_carrier_concordance'] = None
+            concordance_by_source: Dict[str, pd.Series] = {}
+            for source in REPORT_TYPES:
+                if source == 'WGS' or source not in dfs_by_type:
+                    continue
+                source_rows = all_carriers[
+                    (all_carriers['_source'] == source)
+                    & all_carriers['GP2ID'].isin(wgs_sample_ids)
+                ]
+                if source_rows.empty:
+                    continue
+                concordance_by_source[source] = source_rows.groupby('snp_list_id').apply(
+                    _concordance, include_groups=False
+                )
+
+            if concordance_by_source:
+                report['wgs_carrier_concordance'] = [
+                    concordance_by_source.get(src, pd.Series(dtype=float)).get(snp)
+                    for src, snp in zip(report['_source'], report['snp_list_id'])
+                ]
+
+        # CNVs come from NBA intensity data and have no WGS equivalent to
+        # validate against, so both WGS columns stay blank (per the templates)
+        # rather than reporting a misleading False / 0.0.
+        is_cnv = report['_is_cnv'] if '_is_cnv' in report.columns else pd.Series(False, index=report.index)
+        is_cnv = is_cnv.eq(True)
+        if is_cnv.any():
+            report.loc[is_cnv, 'validated_by_wgs'] = None
+            report.loc[is_cnv, 'wgs_carrier_concordance'] = None
+
+        # Capture per-source row counts before _source is dropped
+        primary_source_counts = {
+            src: int((report['_source'] == src).sum())
+            for src in REPORT_TYPES if src in dfs_by_type
+        }
 
         # --- Rename and select final columns ---
         report = report.rename(columns={
@@ -438,11 +813,29 @@ class LocusReportGenerator:
             'variant_interpretation': 'Variant_interpretation',
         })
 
+        # --- Confidence comment ---
+        # Derived from Data_type / validated_by_wgs / wgs_carrier_concordance, so
+        # it must run after the rename. CNV rows are pinned explicitly: they are
+        # NBA-only calls this pipeline never validates against WGS, which is the
+        # same bucket the classifier assigns them, but stating it keeps the intent
+        # clear if the bands ever change.
+        report['comment'] = assign_variant_comment(report)
+        if is_cnv.any():
+            report.loc[is_cnv, 'comment'] = CNV_COMMENT
+        report['comment'] = report['comment'].fillna('')
+
+        n_uncommented = int((report['comment'] == '').sum())
+        if n_uncommented:
+            self.logger.warning(
+                f"{n_uncommented:,} report rows have no confidence comment "
+                f"(called only by EXOMES/IMPUTED, which the comment bands do not cover)"
+            )
+
         output_cols = [
-            'GP2ID', 'Ancestry', 'Gene', 'Variant_ID', 'Variant_Name', 'AA_change', 'rsID',
+            'study', 'GP2ID', 'Ancestry', 'Gene', 'Variant_ID', 'Variant_Name', 'AA_change', 'rsID',
             'NBA_probe_name', 'Zygosity', 'MOI', 'Data_type', 'Pathogenicity',
             'Pathogenicity_source', 'Variant_interpretation',
-            'potential_biallelic', 'validated_by_wgs', 'wgs_carrier_concordance',
+            'potential_biallelic', 'validated_by_wgs', 'wgs_carrier_concordance', 'comment',
         ]
         report = report[[c for c in output_cols if c in report.columns]]
 
@@ -456,12 +849,17 @@ class LocusReportGenerator:
         report.to_csv(out_path, index=False)
 
         n_validated = int(report['validated_by_wgs'].sum()) if 'validated_by_wgs' in report.columns else 0
-        n_biallelic = int(report['potential_biallelic'].sum()) if 'potential_biallelic' in report.columns else 0
+        n_biallelic = int(report['potential_biallelic'].eq(True).sum()) if 'potential_biallelic' in report.columns else 0
+        by_source = ', '.join(
+            f"{src}={count:,}" for src, count in primary_source_counts.items()
+        )
         self.logger.debug(
             f"Saved variant report: {out_path} "
             f"({len(report):,} carrier records, "
             f"{n_validated:,} WGS-validated, "
-            f"{n_biallelic:,} potential biallelic)"
+            f"{n_biallelic:,} potential biallelic; "
+            f"{int(is_cnv.sum()):,} CNV; "
+            f"primary source {by_source})"
         )
 
         return {'variant_report': str(out_path)}
@@ -720,7 +1118,7 @@ class LocusReportGenerator:
 
         # Join with master key to get ancestry and age data for disease duration
         # Include both ancestry labels for proper assignment based on data type
-        master_key_cols = [c for c in ['GP2ID', 'nba_label', 'extended_clinical_data'] if c in self.master_key.columns]
+        master_key_cols = [c for c in ['GP2ID', 'study', 'nba_label', 'extended_clinical_data'] if c in self.master_key.columns]
         if 'wgs_label' in self.master_key.columns:
             master_key_cols.append('wgs_label')
         # Include age columns if available
@@ -748,6 +1146,58 @@ class LocusReportGenerator:
         self.logger.debug(f"Joined clinical data for {len(carriers):,} carrier records")
 
         return carriers
+
+    def _filter_to_master_key(self, carriers: pd.DataFrame, data_type: str) -> pd.DataFrame:
+        """Drop carrier rows whose GP2ID is absent from the master key.
+
+        Genotype files can contain samples the master key does not cover — a
+        cohort genotyped after the key was cut, or one carried over from an
+        earlier release's fileset (e.g. BENHAMIDA samples in the R11 clinical
+        exomes under an R13 key). A left join leaves those rows in the report
+        with a blank study and no ancestry or clinical metadata, which reads as
+        a data error rather than a real carrier call.
+
+        The variant report calls this before merging data types, so the rows are
+        gone prior to every derived column being computed: the Data_type source
+        mask, validated_by_wgs, the potential_biallelic compound-het counts and
+        the per-variant wgs_carrier_concordance denominators all describe only
+        samples the master key knows.
+
+        Locus reports deliberately do not use this: they aggregate by ancestry,
+        where an unmatched sample is already excluded by its missing label.
+
+        Args:
+            carriers: Carrier rows with a ``GP2ID`` column.
+            data_type: Source label, used only for logging.
+
+        Returns:
+            ``carriers`` restricted to master-key samples. Returned unchanged
+            when no master-key IDs are available, so a malformed key cannot
+            silently empty the report.
+        """
+        if carriers.empty or 'GP2ID' not in carriers.columns:
+            return carriers
+
+        if not self._master_key_ids:
+            self.logger.warning(
+                "Master key has no GP2ID column; keeping all "
+                f"{data_type} carriers without clinical metadata"
+            )
+            return carriers
+
+        known = carriers['GP2ID'].astype(str).isin(self._master_key_ids)
+        n_dropped = int((~known).sum())
+        if n_dropped:
+            dropped_ids = sorted(set(carriers.loc[~known, 'GP2ID'].astype(str)))
+            preview = ', '.join(dropped_ids[:5])
+            if len(dropped_ids) > 5:
+                preview += f", ... (+{len(dropped_ids) - 5} more)"
+            self.logger.warning(
+                f"{data_type}: excluded {n_dropped:,} carrier rows from "
+                f"{len(dropped_ids):,} samples not found in the master key: {preview}"
+            )
+
+        return carriers[known].copy()
 
     def _assign_ancestry_by_datatype(self, df: pd.DataFrame, data_type: str) -> pd.DataFrame:
         """Assign ancestry column based on data type.

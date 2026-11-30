@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-Run carriers pipeline for harmonization/extraction across ALL datatypes (NBA, WGS, IMPUTED, EXOMES).
+Run carriers pipeline for harmonization/extraction across the GP2 datatypes.
+Defaults to NBA, WGS and clinical EXOMES; IMPUTED is opt-in via --data-types.
 Executes the full genomic carrier screening pipeline with separate data type outputs.
 
 NOTE: Keep CLI arguments in sync with run_carriers_pipeline_api.py
@@ -56,8 +57,8 @@ def parse_args():
         type=str,
         nargs='+',
         choices=['NBA', 'WGS', 'IMPUTED', 'EXOMES'],
-        default=['NBA', 'WGS', 'IMPUTED', 'EXOMES'],
-        help='Data types to process (default: all four - NBA, WGS, IMPUTED, EXOMES)'
+        default=['NBA', 'WGS', 'EXOMES'],
+        help='Data types to process (default: NBA, WGS, EXOMES). IMPUTED is opt-in: pass it explicitly to include imputed genotypes.'
     )
     parser.add_argument(
         '--release',
@@ -117,13 +118,36 @@ def parse_args():
         '--nba-path',
         type=str,
         default=None,
-        help='Override base path for NBA files (e.g. ~/gcs_mounts/gp2_release12/variant_report_files/nba)'
+        help='Override base path for NBA files, i.e. the directory holding the per-ancestry subdirectories (e.g. ~/gcs_mounts/gp2_release13_staging/raw_genotypes). The fileset basename inside each is detected automatically.'
     )
     parser.add_argument(
         '--wgs-path',
         type=str,
         default=None,
-        help='Override base path for WGS files (e.g. ~/gcs_mounts/gp2_release12/variant_report_files/wgs/joint-calling/plink)'
+        help='Override base path for WGS files, i.e. the directory holding the per-ancestry subdirectories (e.g. ~/gcs_mounts/gp2_release13/wgs/release/plink). Per-chromosome fileset names are detected automatically.'
+    )
+    parser.add_argument(
+        '--imputed-path',
+        type=str,
+        default=None,
+        help='Override base path for IMPUTED files, i.e. the directory holding per-ancestry subdirectories (e.g. ~/gcs_mounts/gp2_release12/variant_report_files/imputed_genotypes). Per-chromosome fileset names are detected automatically.'
+    )
+    parser.add_argument(
+        '--exomes-path',
+        type=str,
+        default=None,
+        help='Override base path for clinical exome files, i.e. the directory holding the per-chromosome filesets (e.g. ~/gcs_mounts/gp2tier2_vwb/release11/clinical_exomes/plink). Fileset names are detected automatically.'
+    )
+    parser.add_argument(
+        '--cnv-path',
+        type=str,
+        default=None,
+        metavar='PATH',
+        help=(
+            'Directory of CNV carrier CSVs (or a single CSV) to fold into the variant '
+            'report. Only exonic calls are included. Each file needs GP2ID, Interval, '
+            'Type and Exonic columns; Exons and Homozygous are used when present.'
+        )
     )
     parser.add_argument(
         '--master-key',
@@ -200,15 +224,130 @@ def preflight_check(settings, data_types: List[str], enable_locus_reports: bool,
         if enable_locus_reports and not os.path.exists(clinical['data_dictionary']):
             errors.append(f"Data dictionary not found: {clinical['data_dictionary']}")
 
+    # NBA: the per-ancestry fileset basename varies by release and by
+    # directory (data return vs staging), so check for an actual .pgen rather
+    # than just the base directory. A directory that exists but holds no
+    # readable fileset would otherwise drop NBA from the plan silently.
     if 'NBA' in data_types:
-        nba_base = settings.nba_base_path or settings.release_path
-        if not os.path.exists(nba_base):
+        nba_base = settings.nba_base_path or os.path.join(settings.release_path, "raw_genotypes")
+        if not os.path.isdir(nba_base):
             errors.append(f"NBA base path not found: {nba_base}")
+        else:
+            nba_ancestries = settings.list_available_ancestries("NBA")
+            if not nba_ancestries:
+                errors.append(
+                    f"No NBA ancestry directories found in: {nba_base}"
+                )
+            else:
+                missing = [
+                    a for a in nba_ancestries
+                    if not os.path.exists(settings.get_nba_path(a) + ".pgen")
+                ]
+                if len(missing) == len(nba_ancestries):
+                    errors.append(
+                        f"No NBA .pgen files found under {nba_base} "
+                        f"(looked in {len(nba_ancestries)} ancestry directories: "
+                        f"{', '.join(nba_ancestries)})"
+                    )
+                elif missing:
+                    errors.append(
+                        f"NBA .pgen missing for {len(missing)} of "
+                        f"{len(nba_ancestries)} ancestries under {nba_base}: "
+                        f"{', '.join(missing)}"
+                    )
 
     if 'WGS' in data_types:
         wgs_base = settings.wgs_base_path or settings.release_path
         if not os.path.exists(wgs_base):
             errors.append(f"WGS base path not found: {wgs_base}")
+        else:
+            wgs_ancestries = settings.list_available_ancestries("WGS")
+            if not wgs_ancestries:
+                errors.append(f"No WGS ancestry directories found in: {wgs_base}")
+            else:
+                missing = [
+                    a for a in wgs_ancestries
+                    if not settings.list_pgen_basenames(settings.get_wgs_ancestry_dir(a))
+                ]
+                if len(missing) == len(wgs_ancestries):
+                    errors.append(
+                        f"No WGS .pgen files found under {wgs_base} "
+                        f"(looked in {len(wgs_ancestries)} ancestry directories: "
+                        f"{', '.join(wgs_ancestries)})"
+                    )
+                elif missing:
+                    errors.append(
+                        f"WGS .pgen missing for {len(missing)} of "
+                        f"{len(wgs_ancestries)} ancestries under {wgs_base}: "
+                        f"{', '.join(missing)}"
+                    )
+
+    # EXOMES and IMPUTED resolve their own base directory (override first, then
+    # the release layout) and return an empty file list when nothing is there.
+    # Without these checks a wrong --exomes-path/--imputed-path is silent: the
+    # data type is dropped from the extraction plan and the failure only shows
+    # up an hour later as a missing parquet in the report step.
+    if 'EXOMES' in data_types:
+        if int(settings.release) < 8:
+            errors.append(
+                f"EXOMES requested but not available for release {settings.release} "
+                f"(release 8+ only) - drop EXOMES from --data-types"
+            )
+        else:
+            exomes_base = settings.get_exomes_base_dir(require_exists=True)
+            if exomes_base is None:
+                attempted = settings.exomes_base_path or os.path.join(
+                    settings.release_path, "clinical_exomes"
+                )
+                errors.append(
+                    f"EXOMES base path not found: {attempted} "
+                    f"(pass --exomes-path, or drop EXOMES from --data-types)"
+                )
+            elif not settings.list_available_exomes_chromosomes():
+                n_pgen = len(settings.list_pgen_basenames(exomes_base))
+                detail = (
+                    f"{n_pgen} .pgen files are there but none match a SNP-list chromosome"
+                    if n_pgen else "directory holds no .pgen files"
+                )
+                errors.append(
+                    f"No usable EXOMES filesets in {exomes_base} ({detail})"
+                )
+
+    if 'IMPUTED' in data_types:
+        imputed_base = settings.get_imputed_base_dir()
+        if not os.path.isdir(imputed_base):
+            errors.append(
+                f"IMPUTED base path not found: {imputed_base} "
+                f"(pass --imputed-path, or drop IMPUTED from --data-types)"
+            )
+        else:
+            imputed_ancestries = settings.list_available_ancestries("IMPUTED")
+            if not imputed_ancestries:
+                errors.append(
+                    f"No IMPUTED ancestry directories found in: {imputed_base}"
+                )
+            else:
+                missing = [
+                    a for a in imputed_ancestries
+                    if not settings.list_pgen_basenames(
+                        os.path.join(imputed_base, a)
+                    )
+                ]
+                if len(missing) == len(imputed_ancestries):
+                    errors.append(
+                        f"No IMPUTED .pgen files found under {imputed_base} "
+                        f"(looked in {len(imputed_ancestries)} ancestry directories: "
+                        f"{', '.join(imputed_ancestries)})"
+                    )
+                elif missing:
+                    errors.append(
+                        f"IMPUTED .pgen missing for {len(missing)} of "
+                        f"{len(imputed_ancestries)} ancestries under {imputed_base}: "
+                        f"{', '.join(missing)}"
+                    )
+
+    if settings.cnv_path and not os.path.exists(settings.cnv_path):
+        errors.append(f"CNV path not found: {settings.cnv_path}")
 
     if errors:
         print("\nPREFLIGHT FAILED — missing required files:")
@@ -310,8 +449,14 @@ def main():
             path_overrides['nba_base_path'] = args.nba_path
         if args.wgs_path:
             path_overrides['wgs_base_path'] = args.wgs_path
+        if args.imputed_path:
+            path_overrides['imputed_base_path'] = args.imputed_path
+        if args.exomes_path:
+            path_overrides['exomes_base_path'] = args.exomes_path
         if args.master_key:
             path_overrides['master_key_path'] = os.path.expanduser(args.master_key)
+        if args.cnv_path:
+            path_overrides['cnv_path'] = os.path.expanduser(args.cnv_path)
 
         if args.optimize:
             logger.debug("Using auto-optimized performance settings")
@@ -387,6 +532,8 @@ def main():
         logger.debug(f"Variant report: {enable_variant_report}")
         logger.debug(f"NBA path override: {args.nba_path or 'None (using default)'}")
         logger.debug(f"WGS path override: {args.wgs_path or 'None (using default)'}")
+        logger.debug(f"IMPUTED path override: {args.imputed_path or 'None (using default)'}")
+        logger.debug(f"EXOMES path override: {args.exomes_path or 'None (using default)'}")
         logger.debug(f"Master key override: {args.master_key or 'None (using default)'}")
         logger.debug(f"Retry failed: {args.retry_failed or 'No'}")
 

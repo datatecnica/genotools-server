@@ -444,6 +444,7 @@ def sample_master_key():
 
     return pd.DataFrame({
         'GP2ID':                    eur_ids + eas_ids,
+        'study':                    ['MOCK'] * 20,
         'nba_label':                ['EUR'] * 10 + ['EAS'] * 10,
         'wgs_label':                ['EUR'] * 10 + ['EAS'] * 10,
         'extended_clinical_data':   eur_ext_clinical + eas_ext_clinical,
